@@ -1,6 +1,18 @@
--- 教材用の架空データベース初期化スクリプト（実在の人物・企業・学校・認証情報は一切含まない）
+-- 教材用の架空データベース初期化スクリプト（solution：最小権限・追記専用の開示記録）
+-- 実在の人物・企業・学校・認証情報は一切含まない
 
-CREATE ROLE lab_app WITH LOGIN PASSWORD 'lab_app_demo_pass';
+CREATE ROLE lab_app WITH
+    LOGIN
+    PASSWORD 'lab_app_demo_pass'
+    NOSUPERUSER
+    NOCREATEDB
+    NOCREATEROLE
+    NOINHERIT
+    NOREPLICATION
+    NOBYPASSRLS;
+
+REVOKE ALL ON DATABASE lab_portal FROM PUBLIC;
+REVOKE ALL ON SCHEMA public FROM PUBLIC;
 
 GRANT CONNECT ON DATABASE lab_portal TO lab_app;
 GRANT USAGE ON SCHEMA public TO lab_app;
@@ -61,10 +73,14 @@ CREATE TABLE disclosure_logs (
     company_id INTEGER,
     student_code TEXT NOT NULL,
     endpoint_kind TEXT NOT NULL,
-    disclosed_fields TEXT NOT NULL DEFAULT '',
+    disclosed_fields TEXT NOT NULL DEFAULT ''
+        CHECK (disclosed_fields IN ('', 'last_name,first_name,login_id')),
     decision TEXT NOT NULL
+        CHECK (decision IN ('disclosed', 'withheld_no_consent', 'denied_unauthenticated', 'not_found')),
+    CHECK (student_code = '(invalid)' OR student_code ~ '^ST-[0-9]{4}$')
 );
 
 GRANT SELECT ON portal_companies, lab_students, lab_offers TO lab_app;
-GRANT SELECT, INSERT, UPDATE, DELETE ON disclosure_logs TO lab_app;
-GRANT USAGE, SELECT ON SEQUENCE disclosure_logs_log_id_seq TO lab_app;
+-- 記録はアプリから追記だけできる（読む・書き換える・消すことはできない）
+GRANT INSERT ON disclosure_logs TO lab_app;
+GRANT USAGE ON SEQUENCE disclosure_logs_log_id_seq TO lab_app;

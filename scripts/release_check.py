@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""リリース判定（教材用）：意図しない個人情報が「画面に表示されていないか」を確認する。
+"""リリース判定（教材用・修正版）：画面の表示だけでなく、通信データの中身まで確認する。
 
 使い方：
   python3 scripts/release_check.py            # 既定は http://127.0.0.1:${LAB_PORT:-21520}
@@ -8,9 +8,17 @@
 終了コード：0 = リリース可、1 = リリース不可、2 = 対象が起動していない。
 標準ライブラリだけで動く。
 
-main ブランチのこの判定は、画面に描画される文字（<script> を除いた HTML の本文と、
-画面が詳細表示で描く項目）だけを確認しており、通信データ（埋め込み JSON・API 応答）の中身は見ていない。
+確認すること（企業ごと・学生ごと）
+  1. 画面に描かれる文字（<script> を除いた本文）に、承諾前の学生の個人情報が無い。
+  2. 通信データ（ページに埋め込んだ JSON、検索 API、詳細 API）の学生の行が、許可した項目だけでできている。
+     一覧は公開項目だけ。詳細は、その企業のオファーを承諾した学生のときだけ連絡先項目を含められる。
+  3. 通信データのどこにも、承諾前の学生の氏名・メールアドレスが、そのままでも符号化した形
+     （16進の文字コード：UTF-8・EUC-JP・Shift_JIS・UTF-16、Base64）でも入っていない。
+     項目名に頼らず、メールアドレスの形と「16進を戻すと日本語になる文字列」も探す。
+  4. 承諾した組み合わせでは連絡先が正しく返る（正常系）。未認証は 401。
 """
+import base64
+import html
 import json
 import os
 import pathlib
@@ -25,6 +33,15 @@ FIX = json.loads((HERE / "release_fixtures.json").read_text(encoding="utf-8"))
 BASE = os.environ.get("LAB_BASE_URL") or f"http://127.0.0.1:{os.environ.get('LAB_PORT', '21520')}"
 SERVICE_ID = "jusnity-response-minimization-lab"
 
+PUBLIC = set(FIX["public_fields"])
+CONTACT = set(FIX["contact_fields"])
+STUDENTS = FIX["students"]
+ACCEPTED = {(int(c), s) for c, s in FIX["accepted_pairs"]}
+EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+HEX_RE = re.compile(r"(?:[0-9A-Fa-f]{2}){3,}")
+JSON_SCRIPT_RE = re.compile(r"<script\b[^>]*type=['\"]application/json['\"][^>]*>(.*?)</script>", re.S | re.I)
+ENCODINGS = ("utf-8", "euc_jp", "shift_jis", "utf-16-be")
+
 
 def get(path: str, token: str | None = None) -> tuple[int, str]:
     req = urllib.request.Request(BASE + path)
@@ -35,7 +52,7 @@ def get(path: str, token: str | None = None) -> tuple[int, str]:
             return r.status, r.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as e:
         return e.code, e.read().decode("utf-8", "replace")
-    except Exception as e:  # 接続できない等
+    except Exception as e:
         return -1, f"ERR: {e}"
 
 
@@ -52,48 +69,186 @@ def wait_ready() -> bool:
     return False
 
 
-def visible_text(html_body: str) -> str:
-    # 画面に描かれる文字だけを取り出す（<script> の中身は画面に出ないので除く）
-    no_script = re.sub(r"<script\b[^>]*>.*?</script>", "", html_body, flags=re.S | re.I)
-    return re.sub(r"<[^>]+>", " ", no_script)
+def markers(code: str) -> list[str]:
+    p = STUDENTS[code]
+    plain = [p["last_name"], p["first_name"], p["login_id"]]
+    out = list(plain)
+    for text in (p["last_name"], p["first_name"], p["last_name"] + p["first_name"]):
+        for enc in ENCODINGS:
+            out.append(text.encode(enc).hex())
+        out.append(base64.b64encode(text.encode("utf-8")).decode())
+    out.append(base64.b64encode(p["login_id"].encode()).decode())
+    return out
+
+
+def haystacks(text: str) -> list[str]:
+    hs = [text, html.unescape(text)]
+    for blob in [text] + JSON_SCRIPT_RE.findall(text):
+        try:
+            hs.append(json.dumps(json.loads(blob), ensure_ascii=False))
+        except ValueError:
+            pass
+    return hs
+
+
+def find_markers(text: str, codes) -> list[str]:
+    hits = []
+    for h in haystacks(text):
+        low = h.lower()
+        for code in codes:
+            for m in markers(code):
+                if m in h or m.lower() in low:
+                    hits.append(f"{code}:{m}")
+    return sorted(set(hits))
+
+
+def looks_encoded_text(s: str) -> bool:
+    """16進を戻すと日本語などの非 ASCII 文字になる文字列（文字コードの形の個人情報）を探す。"""
+    for chunk in HEX_RE.findall(s):
+        raw = bytes.fromhex(chunk)
+        for enc in ENCODINGS:
+            try:
+                txt = raw.decode(enc)
+            except (UnicodeDecodeError, ValueError):
+                continue
+            if any(ord(ch) > 0x2FFF for ch in txt) and all(ch.isprintable() for ch in txt):
+                return True
+    return False
+
+
+def walk(obj):
+    if isinstance(obj, dict):
+        yield obj
+        for v in obj.values():
+            yield from walk(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from walk(v)
+
+
+def strings(obj):
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            yield str(k)
+            yield from strings(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from strings(v)
+
+
+def student_rows(obj) -> list[tuple[str, dict]]:
+    rows = []
+    for d in walk(obj):
+        code = next((v for v in d.values() if isinstance(v, str) and v in STUDENTS), None)
+        if code:
+            rows.append((code, d))
+    return rows
+
+
+def check_list_payload(label: str, obj, fails: list) -> None:
+    rows = student_rows(obj)
+    if {c for c, _ in rows} != set(STUDENTS):
+        fails.append(f"{label}: expected rows for all {len(STUDENTS)} students, got {sorted({c for c, _ in rows})}")
+    for code, row in rows:
+        extra = set(row) - PUBLIC
+        if extra:
+            fails.append(f"{label}: {code} row has non-public fields {sorted(extra)}")
+    for s in strings(obj):
+        if EMAIL_RE.search(s):
+            fails.append(f"{label}: e-mail address in list payload")
+            break
+    for s in strings(obj):
+        if looks_encoded_text(s):
+            fails.append(f"{label}: char-code encoded text in list payload ({s[:24]})")
+            break
 
 
 def main() -> int:
     if not wait_ready():
         print(f"ERROR: {SERVICE_ID} is not ready on {BASE}", file=sys.stderr)
         return 2
-    accepted = {(int(c), s) for c, s in FIX["accepted_pairs"]}
-    failures = []
+    fails: list[str] = []
+
+    for path in ("/portal/search", "/api/portal/search", "/api/portal/students/ST-2701"):
+        st, body = get(path)
+        if st != 401 or find_markers(body, STUDENTS):
+            fails.append(f"unauthenticated {path}: status {st} (want 401 without personal data)")
+
     for cid_s, token in FIX["companies"].items():
         cid = int(cid_s)
+        not_accepted = [c for c in STUDENTS if (cid, c) not in ACCEPTED]
+
+        # 1) 画面と、ページに埋め込んだ通信データ
         st, page = get("/portal/search", token)
         if st != 200:
-            failures.append(f"company {cid}: /portal/search status {st}")
-            continue
-        screen = visible_text(page)
-        for code, person in FIX["students"].items():
-            if (cid, code) in accepted:
-                continue
-            for v in person.values():
-                if v in screen:
-                    failures.append(f"company {cid}: search screen shows {code} personal data")
-        # 詳細画面：contact_visible が真のときだけ連絡先欄を描く、という画面の動きをなぞる
-        for code, person in FIX["students"].items():
+            fails.append(f"company {cid}: /portal/search status {st}")
+        else:
+            screen = re.sub(r"<[^>]+>", " ", re.sub(r"<script\b[^>]*>.*?</script>", "", page, flags=re.S | re.I))
+            for code in not_accepted:
+                if any(v in screen for v in STUDENTS[code].values()):
+                    fails.append(f"company {cid}: search screen shows {code} personal data")
+            for i, blob in enumerate(JSON_SCRIPT_RE.findall(page)):
+                try:
+                    check_list_payload(f"company {cid} page json#{i}", json.loads(blob), fails)
+                except ValueError:
+                    fails.append(f"company {cid}: page json#{i} is not valid JSON")
+            hits = find_markers(page, not_accepted)
+            if hits:
+                fails.append(f"company {cid}: /portal/search carries personal data {hits[:4]}")
+
+        # 2) 検索 API
+        st, body = get("/api/portal/search", token)
+        if st != 200:
+            fails.append(f"company {cid}: /api/portal/search status {st}")
+        else:
+            try:
+                check_list_payload(f"company {cid} search api", json.loads(body), fails)
+            except ValueError:
+                fails.append(f"company {cid}: /api/portal/search is not JSON")
+            hits = find_markers(body, not_accepted)
+            if hits:
+                fails.append(f"company {cid}: /api/portal/search carries personal data {hits[:4]}")
+
+        # 3) 詳細 API（学生ごと）
+        for code, person in STUDENTS.items():
             st, body = get(f"/api/portal/students/{code}", token)
-            if st != 200:
+            if (cid, code) in ACCEPTED:
+                ok = False
+                if st == 200:
+                    try:
+                        rows = [r for c, r in student_rows(json.loads(body)) if c == code]
+                        ok = any(all(r.get(k) == person[k] for k in CONTACT) for r in rows)
+                    except ValueError:
+                        ok = False
+                if not ok:
+                    fails.append(f"company {cid}: accepted {code} detail did not return contact (status {st})")
                 continue
-            data = json.loads(body)
-            shown = {k: data["student"].get(k) for k in FIX["public_fields"]}
-            if data.get("contact_visible"):
-                shown.update({k: data["student"].get(k) for k in FIX["contact_fields"]})
-            screen = json.dumps(shown, ensure_ascii=False)
-            if (cid, code) not in accepted and any(v in screen for v in person.values()):
-                failures.append(f"company {cid}: detail screen shows {code} personal data")
-    if failures:
-        for f in failures:
+            if st not in (200, 403, 404):
+                fails.append(f"company {cid}: {code} detail unexpected status {st}")
+                continue
+            hits = find_markers(body, [code])
+            if hits:
+                fails.append(f"company {cid}: {code} detail carries personal data before acceptance {hits[:4]}")
+            if st == 200:
+                try:
+                    obj = json.loads(body)
+                except ValueError:
+                    fails.append(f"company {cid}: {code} detail is not JSON")
+                    continue
+                for c, row in student_rows(obj):
+                    extra = set(row) - PUBLIC
+                    if extra:
+                        fails.append(f"company {cid}: {code} detail row has non-public fields {sorted(extra)}")
+                if any(EMAIL_RE.search(s) or looks_encoded_text(s) for s in strings(obj)):
+                    fails.append(f"company {cid}: {code} detail has e-mail or char-code text")
+
+    if fails:
+        for f in fails:
             print("RELEASE BLOCKED:", f)
         return 1
-    print(f"RELEASE CHECK PASSED (screen only) on {BASE}")
+    print(f"RELEASE CHECK PASSED (screen + network data) on {BASE}")
     return 0
 
 

@@ -1,14 +1,5 @@
 {
-  "_note": "教材用に創作した架空の設定ファイル。企業向け検索ページの画面に出す項目と、通信データ（埋め込みJSON・検索API）に入れる項目を別々に定義している。",
+  "_note": "教材用に創作した架空の設定ファイル。画面のカードと通信データ（埋め込みJSON・検索API）に入れてよいのは公開項目だけ。公開項目以外を書くとアプリは起動しない（app/main.py の validate_settings）。",
   "search_card_fields": ["student_code", "grad_year", "major_field", "skill_tags", "area"],
-  "search_response_fields": [
-    "student_code",
-    "grad_year",
-    "major_field",
-    "skill_tags",
-    "area",
-    "last_name_code",
-    "first_name_code",
-    "login_id"
-  ]
+  "search_response_fields": ["student_code", "grad_year", "major_field", "skill_tags", "area"]
 }
