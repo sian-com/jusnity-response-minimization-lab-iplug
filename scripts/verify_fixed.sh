@@ -349,9 +349,19 @@ echo "PASS [5a]: api runs as uid 10001; db is only on internal networks not shar
 
 # 記録に失敗したら応答しない：記録への追記権限を一時的に外し、承諾済みの詳細を要求する
 before_fc="$(psql_value "SELECT count(*) FROM disclosure_logs;")"
+# 権限を外している間に中断・失敗しても、終了時に必ず追記の権限を戻す（戻さないと詳細 API が 500 のままになる）
+restore_insert_grant() {
+  docker compose exec -T db psql -U postgres -d lab_portal -t -A -c "GRANT INSERT ON disclosure_logs TO lab_app;" > /dev/null 2>&1 \
+    || echo "WARN: could not restore INSERT on disclosure_logs; run: docker compose down -v" >&2
+}
+trap 'restore_insert_grant; rm -rf "$TMP_DIR"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 psql_value "REVOKE INSERT ON disclosure_logs FROM lab_app;" > /dev/null
 fc_st="$(curl -s -o "$TMP_DIR/fc.body" -w '%{http_code}' -m 5 -H "Authorization: Bearer tok_company_alpha" "${BASE_URL}/api/portal/students/ST-2701" || true)"
 psql_value "GRANT INSERT ON disclosure_logs TO lab_app;" > /dev/null
+trap 'rm -rf "$TMP_DIR"' EXIT
+trap - INT TERM
 after_fc="$(psql_value "SELECT count(*) FROM disclosure_logs;")"
 [[ "$fc_st" == "500" ]] || fail "expected 500 when the disclosure record cannot be written, got ${fc_st}"
 [[ "$before_fc" == "$after_fc" ]] || fail "disclosure_logs changed while INSERT was revoked (${before_fc} -> ${after_fc})"
