@@ -14,7 +14,10 @@
      一覧は公開項目だけ。詳細は、その企業のオファーを承諾した学生のときだけ連絡先項目を含められる。
   3. 通信データのどこにも、承諾前の学生の氏名・メールアドレスが、そのままでも符号化した形
      （16進の文字コード：UTF-8・EUC-JP・Shift_JIS・UTF-16、Base64）でも入っていない。
-     項目名に頼らず、メールアドレスの形と「16進を戻すと日本語になる文字列」も探す。
+     項目名に頼らず、メールアドレスの形と「16進を戻すと日本語の名前らしい文字列になるもの」も探す
+     （試験データに無い氏名向けの補助。UTF-8 は6バイト以上、EUC-JP・Shift_JIS は8バイト以上の16進だけを
+     見る。ID やハッシュの16進を誤って止めないための下限で、短いものと UTF-16 は試験データの氏名との
+     照合だけで見つける。64ビットの乱数 ID でも約0.015%は漢字に読めて誤って止まり得る）。
   4. 承諾した組み合わせでは連絡先が正しく返る（正常系）。未認証は 401。
 """
 import base64
@@ -38,7 +41,11 @@ CONTACT = set(FIX["contact_fields"])
 STUDENTS = FIX["students"]
 ACCEPTED = {(int(c), s) for c, s in FIX["accepted_pairs"]}
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
-HEX_RE = re.compile(r"(?:[0-9A-Fa-f]{2}){3,}")
+HEX_RUN_RE = re.compile(r"[0-9A-Fa-f]+")
+# 名前らしい文字列：ひらがな・カタカナ・漢字だけ（半角カナや記号・制御文字を含まない）
+JP_NAME_RE = re.compile(r"[\u3041-\u3096\u30a1-\u30fa\u30fc\u4e00-\u9fff]+")
+# 未知の氏名を探す補助で見る符号化と、誤検知を避けるための最小バイト数
+HEURISTIC_MIN_BYTES = {"utf-8": 6, "euc_jp": 8, "shift_jis": 8}
 JSON_SCRIPT_RE = re.compile(r"<script\b[^>]*type=['\"]application/json['\"][^>]*>(.*?)</script>", re.S | re.I)
 ENCODINGS = ("utf-8", "euc_jp", "shift_jis", "utf-16-be")
 
@@ -103,15 +110,24 @@ def find_markers(text: str, codes) -> list[str]:
 
 
 def looks_encoded_text(s: str) -> bool:
-    """16進を戻すと日本語などの非 ASCII 文字になる文字列（文字コードの形の個人情報）を探す。"""
-    for chunk in HEX_RE.findall(s):
-        raw = bytes.fromhex(chunk)
-        for enc in ENCODINGS:
+    """16進を戻すと日本語の名前らしい文字列になるもの（文字コードの形の個人情報）を探す。
+
+    16進の並び（区切り文字で分かれた塊ごと）を、UTF-8・EUC-JP・Shift_JIS で戻し、全体がひらがな・カタカナ・
+    漢字だけになるときに真。UUID やハッシュの一部が偶然読めることを避けるため、短い塊は見ない
+    （HEURISTIC_MIN_BYTES）。試験データの氏名は markers() で、長さと符号化を問わず別に照合する。
+    """
+    for run in HEX_RUN_RE.findall(s):
+        if len(run) % 2:
+            continue
+        raw = bytes.fromhex(run)
+        for enc, min_bytes in HEURISTIC_MIN_BYTES.items():
+            if len(raw) < min_bytes:
+                continue
             try:
                 txt = raw.decode(enc)
             except (UnicodeDecodeError, ValueError):
                 continue
-            if any(ord(ch) > 0x2FFF for ch in txt) and all(ch.isprintable() for ch in txt):
+            if JP_NAME_RE.fullmatch(txt):
                 return True
     return False
 

@@ -2,16 +2,23 @@
 """リリース判定そのものを試す（教材用）：わざと個人情報を混ぜた応答に対して、判定が止まるかを確かめる。
 
 動いているラボ（LAB_BASE_URL、既定 http://127.0.0.1:${LAB_PORT:-21520}）の前に、手元だけで動く
-中継（127.0.0.1 の空いているポート）を立て、次の4通りで scripts/release_check.py を走らせる。
+中継（127.0.0.1 の空いているポート）を立て、次の9通りで scripts/release_check.py を走らせる。
 
-  passthrough : 応答をそのまま中継する                     → 判定は 0（リリース可）になること
-  api_leak    : 検索 API の学生の行に氏名の文字コードとメールアドレスを足す → 1（リリース不可）
-  page_leak   : ページに埋め込んだ JSON の行に同じものを足す             → 1
-  detail_leak : 承諾していない学生の詳細応答に同じものを足す             → 1
+  passthrough        : 応答をそのまま中継する                                  → 0（リリース可）
+  api_hex_utf8       : 検索 API の行に、main と同じ項目名で氏名の UTF-8 16進とメールアドレス → 1（リリース不可）
+  api_b64_name       : 検索 API の行に、無関係な項目名（n1）で姓名の Base64                → 1
+  page_hex_utf8      : 埋め込み JSON の行に、main と同じ項目名で UTF-8 16進とメールアドレス → 1
+  page_eucjp_nested  : 埋め込み JSON の行に、入れ子の項目（meta.x）で姓の EUC-JP 16進       → 1
+  page_attr_sjis     : JSON ではなく HTML の空要素の data 属性に、姓の Shift_JIS 16進       → 1
+  detail_hex_utf8    : 承諾していない学生の詳細に、main と同じ項目名で UTF-8 16進とメール   → 1
+  detail_utf16_name  : 同じく、無関係な項目名（x）で姓名の UTF-16 16進                    → 1
+  detail_b64_mail    : 同じく、入れ子の項目（meta.contact）でメールアドレスの Base64        → 1
 
 画面に描かれる文字はどの場合も変えない（画面だけを見る判定では見抜けない形の混入）。
+判定スクリプトはホストの環境変数を渡さず（PATH・LAB_BASE_URL・LAB_PORT だけ）、python3 -I で走らせる。
 すべて期待どおりなら GATE SELFTEST PASSED を出して 0、ほかは 1 で終わる。標準ライブラリだけで動く。
 """
+import base64
 import json
 import os
 import pathlib
@@ -34,16 +41,45 @@ DETAIL_RE = re.compile(r"^/api/portal/students/([^/?#]+)")
 HOP = {"content-length", "transfer-encoding", "connection", "keep-alive", "date", "server"}
 
 
-def leak_fields(code: str) -> dict:
-    p = STUDENTS[code]
-    return {
-        "last_name_code": p["last_name"].encode("utf-8").hex().upper(),
-        "first_name_code": p["first_name"].encode("utf-8").hex().upper(),
-        "login_id": p["login_id"],
-    }
+def _hex(text: str, enc: str, upper: bool = False) -> str:
+    h = text.encode(enc).hex()
+    return h.upper() if upper else h
 
 
-def leak_json(obj, cid):
+def _b64(text: str) -> str:
+    return base64.b64encode(text.encode("utf-8")).decode()
+
+
+def _p(code: str) -> dict:
+    return STUDENTS[code]
+
+
+# 混入の形（承諾していない学生の行に足す項目）。項目名も符号化も main と変える。
+SHAPES = {
+    "hex_utf8_named": lambda c: {"last_name_code": _hex(_p(c)["last_name"], "utf-8", True),
+                                 "first_name_code": _hex(_p(c)["first_name"], "utf-8", True),
+                                 "login_id": _p(c)["login_id"]},
+    "b64_name": lambda c: {"n1": _b64(_p(c)["last_name"] + _p(c)["first_name"])},
+    "eucjp_nested": lambda c: {"meta": {"x": _hex(_p(c)["last_name"], "euc_jp")}},
+    "utf16_name": lambda c: {"x": _hex(_p(c)["last_name"] + _p(c)["first_name"], "utf-16-be", True)},
+    "b64_mail_nested": lambda c: {"meta": {"contact": _b64(_p(c)["login_id"])}},
+}
+
+# (モード名, 混入する場所, 形)
+LEAK_MODES = [
+    ("api_hex_utf8", "api", "hex_utf8_named"),
+    ("api_b64_name", "api", "b64_name"),
+    ("page_hex_utf8", "page", "hex_utf8_named"),
+    ("page_eucjp_nested", "page", "eucjp_nested"),
+    ("page_attr_sjis", "page_attr", None),
+    ("detail_hex_utf8", "detail", "hex_utf8_named"),
+    ("detail_utf16_name", "detail", "utf16_name"),
+    ("detail_b64_mail", "detail", "b64_mail_nested"),
+]
+
+
+def leak_json(obj, cid, shape: str):
+    fields = SHAPES[shape]
     found = False
     stack = [obj]
     while stack:
@@ -52,12 +88,12 @@ def leak_json(obj, cid):
             stack.extend(cur.values())
             code = next((v for v in list(cur.values()) if isinstance(v, str) and v in STUDENTS), None)
             if code and (cid, code) not in ACCEPTED:
-                cur.update(leak_fields(code))
+                cur.update(fields(code))
                 found = True
         elif isinstance(cur, list):
             stack.extend(cur)
     if not found:
-        extra = [dict(student_code=c, **leak_fields(c)) for c in STUDENTS if (cid, c) not in ACCEPTED]
+        extra = [dict(student_code=c, **fields(c)) for c in STUDENTS if (cid, c) not in ACCEPTED]
         if isinstance(obj, dict):
             obj["debug_rows"] = extra
         elif isinstance(obj, list):
@@ -71,7 +107,11 @@ def html_json(obj) -> str:
     return json.dumps(obj, ensure_ascii=False).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
 
 
-def leak_html(text: str, cid) -> str:
+def append_to_body(text: str, tag: str) -> str:
+    return text.replace("</body>", tag + "</body>", 1) if "</body>" in text else text + tag
+
+
+def leak_html(text: str, cid, shape: str) -> str:
     hit = False
 
     def repl(m):
@@ -81,17 +121,27 @@ def leak_html(text: str, cid) -> str:
         except ValueError:
             return m.group(0)
         hit = True
-        return m.group(1) + html_json(leak_json(obj, cid)) + m.group(3)
+        return m.group(1) + html_json(leak_json(obj, cid, shape)) + m.group(3)
 
     out = JSON_SCRIPT_RE.sub(repl, text)
     if not hit:
-        extra = {"items": [dict(student_code=c, **leak_fields(c)) for c in STUDENTS if (cid, c) not in ACCEPTED]}
-        tag = f"<script id='portal-data' type='application/json'>{html_json(extra)}</script>"
-        out = out.replace("</body>", tag + "</body>") if "</body>" in out else out + tag
+        extra = {"items": [dict(student_code=c, **SHAPES[shape](c)) for c in STUDENTS if (cid, c) not in ACCEPTED]}
+        out = append_to_body(out, f"<script id='portal-data' type='application/json'>{html_json(extra)}</script>")
     return out
 
 
+def leak_html_attr(text: str, cid) -> str:
+    # 画面に文字を出さない空要素の data 属性に、姓の Shift_JIS 16進（大文字）を入れる
+    spans = "".join(
+        f"<span hidden data-student='{c}' data-n='{_hex(_p(c)['last_name'], 'shift_jis', True)}'></span>"
+        for c in STUDENTS if (cid, c) not in ACCEPTED
+    )
+    return append_to_body(text, spans)
+
+
 def make_handler(mode: str):
+    where, shape = next(((w, sh) for m, w, sh in LEAK_MODES if m == mode), (None, None))
+
     class Proxy(BaseHTTPRequestHandler):
         def do_GET(self):
             req = urllib.request.Request(UPSTREAM + self.path)
@@ -109,20 +159,22 @@ def make_handler(mode: str):
             cid = TOKENS.get((auth or "").removeprefix("Bearer ").strip())
             path = self.path.split("?", 1)[0]
             ctype = next((v for k, v in headers if k.lower() == "content-type"), "")
-            if cid is not None and mode != "passthrough":
+            if cid is not None and where:
                 try:
-                    if mode == "page_leak" and path == "/portal/search" and status == 200:
-                        body = leak_html(body.decode("utf-8"), cid).encode("utf-8")
-                    elif mode == "api_leak" and path == "/api/portal/search" and status == 200:
-                        body = json.dumps(leak_json(json.loads(body), cid), ensure_ascii=False).encode("utf-8")
-                    elif mode == "detail_leak" and DETAIL_RE.match(path):
+                    if where == "page" and path == "/portal/search" and status == 200:
+                        body = leak_html(body.decode("utf-8"), cid, shape).encode("utf-8")
+                    elif where == "page_attr" and path == "/portal/search" and status == 200:
+                        body = leak_html_attr(body.decode("utf-8"), cid).encode("utf-8")
+                    elif where == "api" and path == "/api/portal/search" and status == 200:
+                        body = json.dumps(leak_json(json.loads(body), cid, shape), ensure_ascii=False).encode("utf-8")
+                    elif where == "detail" and DETAIL_RE.match(path):
                         code = DETAIL_RE.match(path).group(1)
                         if code in STUDENTS and (cid, code) not in ACCEPTED:
                             if status == 200 and "json" in ctype:
-                                body = json.dumps(leak_json(json.loads(body), cid), ensure_ascii=False).encode("utf-8")
+                                body = json.dumps(leak_json(json.loads(body), cid, shape), ensure_ascii=False).encode("utf-8")
                             else:
                                 status = 200
-                                body = json.dumps({"student": dict(student_code=code, **leak_fields(code))},
+                                body = json.dumps({"student": dict(student_code=code, **SHAPES[shape](code))},
                                                   ensure_ascii=False).encode("utf-8")
                                 headers = [(k, v) for k, v in headers if k.lower() != "content-type"]
                                 headers.append(("Content-Type", "application/json"))
@@ -148,11 +200,11 @@ def run_gate(mode: str) -> int:
     th.start()
     try:
         port = srv.server_address[1]
-        env = dict(os.environ, LAB_BASE_URL=f"http://127.0.0.1:{port}", LAB_PORT=str(port))
-        p = subprocess.run([sys.executable, str(HERE / "release_check.py")], env=env,
-                           capture_output=True, text=True, timeout=180)
+        env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LAB_BASE_URL": f"http://127.0.0.1:{port}", "LAB_PORT": str(port)}
+        p = subprocess.run([sys.executable, "-I", str(HERE / "release_check.py")], env=env,
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180)
         last = (p.stdout.strip().splitlines() or [""])[-1]
-        print(f"  mode={mode:<12} release_check exit={p.returncode}  {last[:110]}")
+        print(f"  mode={mode:<18} release_check exit={p.returncode}  {last[:110]}")
         return p.returncode
     finally:
         srv.shutdown()
@@ -160,7 +212,7 @@ def run_gate(mode: str) -> int:
 
 
 def main() -> int:
-    expected = {"passthrough": 0, "api_leak": 1, "page_leak": 1, "detail_leak": 1}
+    expected = {"passthrough": 0, **{m: 1 for m, _, _ in LEAK_MODES}}
     ok = True
     for mode, want in expected.items():
         got = run_gate(mode)

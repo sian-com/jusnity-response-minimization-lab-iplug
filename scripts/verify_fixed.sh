@@ -245,7 +245,30 @@ if ! python3 scripts/gate_selftest.py > "$TMP_DIR/gate.txt" 2>&1; then
 fi
 cat "$TMP_DIR/gate.txt"
 grep -q "^GATE SELFTEST PASSED$" "$TMP_DIR/gate.txt" || fail "gate_selftest.py did not print its pass marker"
-echo "PASS [3]: release gate passes the fixed build and blocks API / page-data / detail leaks (screen unchanged)."
+echo "PASS [3]: release gate passes the fixed build and blocks all 8 injected leak shapes in API / page-data / HTML attribute / detail (screen unchanged)."
+
+# 試験データに無い氏名を探す補助の判定が、ID やハッシュの16進を誤って止めないこと（と、名前の16進は止めること）
+python3 - <<'PY' || fail "release_check.looks_encoded_text misclassified hex values"
+import hashlib, random, sys, uuid
+sys.dont_write_bytecode = True
+sys.path.insert(0, "scripts")
+import release_check as rc
+benign = ["550e8400-e29b-41d4-a716-446655440000", "deadbeef", "0123456789abcdef",
+          hashlib.sha256(b"x").hexdigest(), hashlib.sha1(b"x").hexdigest(), hashlib.md5(b"x").hexdigest()]
+rnd = random.Random(20261211)
+benign += [str(uuid.UUID(int=rnd.getrandbits(128), version=4)) for _ in range(2000)]
+benign += ["%032x" % rnd.getrandbits(128) for _ in range(2000)]
+fp = [b for b in benign if rc.looks_encoded_text(b)]
+if fp:
+    sys.exit(f"FAIL: benign hex flagged as encoded name: {fp[:3]} ({len(fp)} of {len(benign)})")
+names = ["山田太郎", "新井由美", "高橋健一"]
+encoded = [n.encode(e).hex() for n in names for e in ("utf-8", "euc_jp", "shift_jis")]
+encoded += [x.upper() for x in encoded]
+missed = [e for e in encoded if not rc.looks_encoded_text(e)]
+if missed:
+    sys.exit(f"FAIL: encoded names not flagged: {missed[:3]}")
+print(f"PASS [3b]: {len(benign)} UUID/hash/ID hex values not flagged; {len(encoded)} hex-encoded unknown names (UTF-8/EUC-JP/Shift_JIS) flagged.")
+PY
 
 echo "=== [4] Layer 4: disclosure_logs rows match the 11 detail requests 1-to-1, without personal values, append-only ==="
 psql_value "SELECT coalesce(json_agg(t ORDER BY t.log_id)::text, '[]') FROM (SELECT log_id, company_id, student_code, endpoint_kind, disclosed_fields, decision FROM disclosure_logs WHERE log_id > ${start_id} AND log_id <= ${end_id}) t;" > "$TMP_DIR/logs.json"
@@ -302,5 +325,45 @@ with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
             sys.exit(f"FAIL: {label} unexpectedly succeeded")
 print("PASS [4b]: lab_app is not superuser; disclosure_logs is append-only (SELECT/UPDATE/DELETE 42501) and rejects personal values (23514).")
 PY
+
+echo "=== [5] Runtime settings described in README: non-root api, host exposure, internal network, fail-closed logging ==="
+api_uid="$(docker compose exec -T api id -u | tr -d '[:space:]')" || fail "could not run id in api container"
+[[ "$api_uid" == "10001" ]] || fail "api runs as uid ${api_uid}, want 10001"
+
+# コンテナの ID はコンテナ内の /etc/hostname（短い ID）から取る
+cid_of() { docker compose exec -T "$1" cat /etc/hostname | tr -d '[:space:]'; }
+nets_of() { docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{println $k}}{{end}}' "$1" | sed '/^$/d' | sort; }
+db_id="$(cid_of db)"; api_id="$(cid_of api)"
+gw_id="$(cid_of gateway)"
+[[ -n "$db_id" && -n "$api_id" && -n "$gw_id" ]] || fail "could not find db/api/gateway containers"
+db_nets="$(nets_of "$db_id")"; gw_nets="$(nets_of "$gw_id")"
+[[ -n "$db_nets" ]] || fail "db has no networks"
+while read -r n; do
+  [[ "$(docker network inspect -f '{{.Internal}}' "$n")" == "true" ]] || fail "db network ${n} is not internal"
+  if grep -qx "$n" <<< "$gw_nets"; then fail "gateway shares network ${n} with db"; fi
+done <<< "$db_nets"
+[[ -z "$(docker port "$db_id")" && -z "$(docker port "$api_id")" ]] || fail "db or api publishes a host port"
+gw_ports="$(docker port "$gw_id")"
+[[ "$gw_ports" == "8080/tcp -> 127.0.0.1:${PORT}" ]] || fail "gateway host ports unexpected: ${gw_ports}"
+echo "PASS [5a]: api runs as uid 10001; db is only on internal networks not shared with gateway; only gateway publishes 127.0.0.1:${PORT}."
+
+# 記録に失敗したら応答しない：記録への追記権限を一時的に外し、承諾済みの詳細を要求する
+before_fc="$(psql_value "SELECT count(*) FROM disclosure_logs;")"
+psql_value "REVOKE INSERT ON disclosure_logs FROM lab_app;" > /dev/null
+fc_st="$(curl -s -o "$TMP_DIR/fc.body" -w '%{http_code}' -m 5 -H "Authorization: Bearer tok_company_alpha" "${BASE_URL}/api/portal/students/ST-2701" || true)"
+psql_value "GRANT INSERT ON disclosure_logs TO lab_app;" > /dev/null
+after_fc="$(psql_value "SELECT count(*) FROM disclosure_logs;")"
+[[ "$fc_st" == "500" ]] || fail "expected 500 when the disclosure record cannot be written, got ${fc_st}"
+[[ "$before_fc" == "$after_fc" ]] || fail "disclosure_logs changed while INSERT was revoked (${before_fc} -> ${after_fc})"
+PYTHONPATH="$TMP_DIR" python3 - "$TMP_DIR/fc.body" <<'PY' || fail "response body carried personal data although the record failed"
+import pathlib, sys
+from pii import STUDENTS, EMAIL_RE, leaked
+body = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
+if leaked(body, sorted(STUDENTS)) or EMAIL_RE.search(body):
+    sys.exit(1)
+PY
+ok_st="$(curl -s -o /dev/null -w '%{http_code}' -m 5 -H "Authorization: Bearer tok_company_alpha" "${BASE_URL}/api/portal/students/ST-2701")"
+[[ "$ok_st" == "200" ]] || fail "detail did not recover after restoring INSERT (got ${ok_st})"
+echo "PASS [5b]: when the disclosure record cannot be written, the detail API returns 500 without contact data (fail-closed), and recovers afterwards."
 
 echo "ALL FIXED VERIFICATION CHECKS PASSED"
