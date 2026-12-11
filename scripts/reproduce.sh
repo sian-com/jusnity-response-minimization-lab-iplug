@@ -15,14 +15,14 @@ echo "=== [0] Waiting for service readiness (${BASE_URL}/ready) ==="
 ready_ok=0
 for _ in $(seq 1 30); do
   resp="$(curl -fsS -m 2 "${BASE_URL}/ready" 2>/dev/null || true)"
-  if echo "$resp" | python3 -c 'import sys,json; d=json.load(sys.stdin); sys.exit(0 if d.get("service")=="jusnity-response-minimization-lab" and d.get("students_seeded")==5 else 1)' 2>/dev/null; then
+  if echo "$resp" | python3 -c 'import sys,json; d=json.load(sys.stdin); sys.exit(0 if d.get("service")=="jusnity-response-minimization-lab" and d.get("variant")=="vulnerable-main" and d.get("students_seeded")==5 else 1)' 2>/dev/null; then
     ready_ok=1
     break
   fi
   sleep 1
 done
 if [[ "$ready_ok" -ne 1 ]]; then
-  echo "ERROR: jusnity-response-minimization-lab did not become ready on ${BASE_URL} (another service on this port?)" >&2
+  echo "ERROR: jusnity-response-minimization-lab (vulnerable-main) did not become ready on ${BASE_URL} (another variant or service on this port?)" >&2
   exit 1
 fi
 
