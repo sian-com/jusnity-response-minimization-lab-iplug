@@ -1,0 +1,21 @@
+{
+  "_note": "リリース判定（scripts/release_check.py）が使う架空の試験データ。db/init.sql の架空データと対応している。",
+  "companies": {
+    "1": "tok_company_alpha",
+    "2": "tok_company_bravo",
+    "3": "tok_company_charlie"
+  },
+  "accepted_pairs": [
+    [1, "ST-2701"],
+    [2, "ST-2801"]
+  ],
+  "public_fields": ["student_code", "grad_year", "major_field", "skill_tags", "area"],
+  "contact_fields": ["last_name", "first_name", "login_id"],
+  "students": {
+    "ST-2701": {"last_name": "山田", "first_name": "太郎", "login_id": "taro.yamada@example.invalid"},
+    "ST-2702": {"last_name": "佐藤", "first_name": "花子", "login_id": "hanako.sato@example.invalid"},
+    "ST-2703": {"last_name": "渡辺", "first_name": "健太", "login_id": "kenta.watanabe@example.invalid"},
+    "ST-2801": {"last_name": "鈴木", "first_name": "一郎", "login_id": "ichiro.suzuki@example.invalid"},
+    "ST-2802": {"last_name": "伊藤", "first_name": "美咲", "login_id": "misaki.ito@example.invalid"}
+  }
+}
